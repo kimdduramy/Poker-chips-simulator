@@ -1,8 +1,8 @@
-import { env } from 'cloudflare:workers';
-import { runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test';
 import { describe, expect, it } from 'vitest';
-import { originAllowed, randomCode } from '../src/index';
-import { api, Client, createRoom, table, tokenFor } from './client';
+import { originAllowed, randomCode } from '../src/http';
+import { newRoom } from '../src/room';
+import { LostRoom } from '../src/store';
+import { api, Client, createRoom, main, open, SITE, startServer, store, table, tokenFor } from './client';
 
 describe('http api', () => {
   it('reports health and creates rooms with valid codes', async () => {
@@ -16,26 +16,26 @@ describe('http api', () => {
   it('returns 404 for unknown or malformed rooms without creating them', async () => {
     expect((await api('/api/rooms/ZZZZ')).status).toBe(404);
     expect((await api('/api/rooms/zz1')).status).toBe(404);
-    const ws = await api('/api/rooms/ZZZZ/ws', { headers: { Upgrade: 'websocket' } });
-    expect(ws.status).toBe(404);
-    const stub = env.ROOMS.get(env.ROOMS.idFromName('ZZZZ'));
-    const keys = await runInDurableObject(stub, (_, state) => state.storage.list());
-    expect(keys.size).toBe(0);
+    expect(await open('/api/rooms/ZZZZ/ws')).toBe(404);
+    expect(await store.read('ZZZZ')).toBeNull();
   });
 
   it('rejects foreign origins and non websocket upgrades', async () => {
     const code = await createRoom();
-    const res = await api(`/api/rooms/${code}/ws`, { headers: { Upgrade: 'websocket', Origin: 'https://evil.example' } });
-    expect(res.status).toBe(403);
+    expect(await open(`/api/rooms/${code}/ws`, { Origin: 'https://evil.example' })).toBe(403);
+    // Hosting과 Cloud Run은 주소가 달라서, 허용한 사이트에서 바로 연결할 수 있어야 해요
+    const ws = await open(`/api/rooms/${code}/ws`, { Origin: SITE });
+    expect(ws).not.toBeTypeOf('number');
+    (ws as Exclude<typeof ws, number>).close();
     expect((await api(`/api/rooms/${code}/ws`)).status).toBe(426);
-    expect(originAllowed('https://chip-poker.pages.dev', {} as never)).toBe(true);
-    expect(originAllowed('https://feat-x.chip-poker.pages.dev', {} as never)).toBe(true);
-    expect(originAllowed('http://localhost:5173', {} as never)).toBe(true);
-    expect(originAllowed('https://chip-poker.pages.dev.evil.com', {} as never)).toBe(false);
-    expect(originAllowed('http://chip-poker.pages.dev', {} as never)).toBe(false);
-    // 내 배포 주소(같은 사이트)에서 온 요청은 허용, 다른 사이트는 거절
-    expect(originAllowed('https://my-poker.example.com', {} as never, 'my-poker.example.com')).toBe(true);
-    expect(originAllowed('https://evil.example', {} as never, 'my-poker.example.com')).toBe(false);
+    const allowed = [SITE];
+    expect(originAllowed(undefined, allowed)).toBe(true);
+    expect(originAllowed(SITE, allowed)).toBe(true);
+    expect(originAllowed('http://localhost:5173', allowed)).toBe(true);
+    expect(originAllowed(`${SITE}.evil.com`, allowed)).toBe(false);
+    expect(originAllowed('http://my-poker.web.app', allowed)).toBe(false);
+    expect(originAllowed('https://evil.example', allowed)).toBe(false);
+    expect(originAllowed('null', allowed)).toBe(false);
   });
 
   it('rate limits table creation per address', async () => {
@@ -235,20 +235,15 @@ describe('seats and devices', () => {
     await ana.ok({ type: 'start', v: ana.state.v });
     await ben.settle();
     // 테스트에선 대기 시간이 꺼져 있어서, 딜러가 까는 중인 상태를 직접 만들어요
-    const stub = env.ROOMS.get(env.ROOMS.idFromName(code));
-    await runInDurableObject(stub, async (room) => {
-      const r = room as unknown as { s: { dealUntil: number | null } };
-      r.s.dealUntil = Date.now() + 5000;
-    });
+    const room = (await main.liveRoom(code)) as unknown as { s: { dealUntil: number | null } };
+    room.s.dealUntil = Date.now() + 5000;
     const t = ana.state.room.game.toActId!;
     const c = clients.find((x) => x.state.you.id === t)!;
     const legal = c.state.you.legal!;
     expect(await c.request({ type: 'act', v: c.state.v, kind: legal.canCheck ? 'check' : 'call' })).toMatchObject({
       code: 'PHASE',
     });
-    await runInDurableObject(stub, async (room) => {
-      (room as unknown as { s: { dealUntil: number | null } }).s.dealUntil = Date.now() - 1000;
-    });
+    room.s.dealUntil = Date.now() - 1000;
     await c.ok({ type: 'act', v: c.state.v, kind: legal.canCheck ? 'check' : 'call' });
   });
 
@@ -367,19 +362,75 @@ describe('seats and devices', () => {
 describe('lifecycle', () => {
   it('persists state and expires idle rooms', async () => {
     const { code, clients } = await table(['Ana', 'Ben']);
-    const stub = env.ROOMS.get(env.ROOMS.idFromName(code));
-    const stored = await runInDurableObject(stub, async (_, state) => state.storage.get<{ v: number }>('room'));
-    expect(stored?.v).toBe(clients[0].state.v);
-    expect(await runInDurableObject(stub, (_, state) => state.storage.getAlarm())).not.toBeNull();
+    expect((await store.read(code))?.room.v).toBe(clients[0].state.v);
 
-    await runInDurableObject(stub, async (instance: unknown) => {
-      (instance as { s: { lastActivity: number } }).s.lastActivity = 0;
-    });
-    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    const room = (await main.liveRoom(code)) as unknown as {
+      s: { lastActivity: number };
+      run(job: () => Promise<void>): Promise<void>;
+      expire(): Promise<void>;
+    };
+    room.s.lastActivity = 0;
+    await room.run(() => room.expire());
     await clients[0].waitFor((m) => m.type === 'closed' && m.reason === 'expired');
     expect((await api(`/api/rooms/${code}`)).status).toBe(404);
-    const keys = await runInDurableObject(stub, (_, state) => state.storage.list());
-    expect(keys.size).toBe(0);
+    expect(await store.read(code)).toBeNull();
+  });
+
+  it('an expired room that was never deleted is gone, and its code can be used again', async () => {
+    const code = await createRoom();
+    const old = newRoom(code, false);
+    expect(await store.create(code, old)).toBe(false);
+    const lease = (await store.claim(code, () => undefined))!;
+    old.room.lastActivity = 0;
+    await lease.save(old);
+    lease.release();
+    expect((await api(`/api/rooms/${code}`)).status).toBe(404);
+    expect(await open(`/api/rooms/${code}/ws`)).toBe(404);
+    expect(await store.create(code, newRoom(code, true))).toBe(true);
+    expect((await store.read(code))?.room.cardMode).toBe(true);
+  });
+
+  it('a table survives everyone disconnecting', async () => {
+    const { code, clients } = await table(['Ana', 'Ben'], { cardMode: true });
+    await clients[0].ok({ type: 'start', v: clients[0].state.v });
+    const before = await clients[0].settle();
+    for (const c of clients) c.ws.close();
+    await new Promise((r) => setTimeout(r, 200));
+    const back = await Client.connect(code, tokenFor(1));
+    expect(back.state.you.hole).toEqual(before.you.hole);
+    expect(back.state.room.game).toEqual(before.room.game);
+  });
+
+  it('when a deploy starts a new server, the table moves there without splitting in two', async () => {
+    const { code, clients } = await table(['Ana', 'Ben', 'Cat']);
+    const [ana, ben, cat] = clients;
+    await ana.ok({ type: 'start', v: ana.state.v });
+    const before = await ana.settle();
+
+    // 새 서버에 Ben만 다시 연결하면, 옛 서버는 손을 떼고 남은 폰을 끊어요 (폰은 알아서 다시 연결해요)
+    const next = await startServer();
+    ben.ws.close();
+    const ben2 = await Client.connect(code, tokenFor(2), next.base);
+    expect(ben2.state.room.game).toEqual(before.room.game);
+    await ana.waitFor(() => ana.closed !== null);
+    await cat.waitFor(() => cat.closed !== null);
+    expect(ana.closed?.code).toBe(1012);
+
+    const ana2 = await Client.connect(code, tokenFor(1), next.base);
+    await ana2.ok({ type: 'act', v: ana2.state.v, kind: 'call' });
+    expect((await ben2.settle()).room.game).toEqual(ana2.state.room.game);
+  });
+
+  it('a server that lost the room cannot overwrite it', async () => {
+    const code = await createRoom();
+    const old = (await store.claim(code, () => undefined))!;
+    const current = (await store.claim(code, () => undefined))!;
+    await expect(old.save(old.data)).rejects.toThrow(LostRoom);
+    await expect(old.remove()).rejects.toThrow(LostRoom);
+    await current.save(current.data);
+    await current.save(current.data);
+    old.release();
+    current.release();
   });
 
   it('bank: rebuy is a loan only the borrower can pay back, between hands', async () => {

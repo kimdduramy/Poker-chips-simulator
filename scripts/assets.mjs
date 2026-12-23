@@ -63,7 +63,6 @@ await render(
         <div>시뮬레이터</div>
       </div>
       <div style="margin-top:34px;font-size:38px;line-height:1.35;color:#bdbcb7;letter-spacing:-1px">칩은 폰으로, 카드는 테이블에서.</div>
-      <div style="margin-top:34px;font-size:24px;color:#8d8c87">chip-poker.pages.dev</div>
     </div>
     <div style="position:absolute;right:90px;top:70px;width:340px;height:640px;border-radius:52px;background:#141414;box-shadow:0 0 0 10px #232323, 0 40px 80px rgba(0,0,0,.6);overflow:hidden">
       <div style="padding:40px 30px 0">

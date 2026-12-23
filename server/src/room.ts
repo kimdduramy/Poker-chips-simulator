@@ -1,4 +1,5 @@
-import { DurableObject } from 'cloudflare:workers';
+import { createHash } from 'node:crypto';
+import { WebSocket } from 'ws';
 import {
   act,
   addPlayer,
@@ -42,17 +43,16 @@ import {
   type ServerMessage,
   type ShownHand,
 } from '../../shared/protocol';
-import type { Env } from './index';
+import { IDLE_TTL_MS, LostRoom, type Lease, type RoomData } from './store';
 
 export const DEFAULT_SETTINGS: Settings = { sb: 5, bb: 10, startingStack: 1000, buyInPrice: 0 };
 /** 폰 시계 차이로 버튼이 막 풀린 순간 누른 게 거절되지 않게 조금 봐줘요 */
 const DEAL_GRACE_MS = 400;
-export const IDLE_TTL_MS = 12 * 60 * 60 * 1000;
 const UNDO_DEPTH = 30;
 const LOG_KEEP = 100;
 const LOG_SEND = 100;
 const HANDS_KEEP = 50;
-const MAX_SOCKETS = 40;
+export const MAX_SOCKETS = 40;
 const MAX_MEMBERS = 10;
 const RATE_PER_SEC = 8;
 const RATE_BURST = 20;
@@ -76,7 +76,7 @@ interface Snapshot {
   game: Game;
 }
 
-interface Stored {
+export interface Stored {
   code: string;
   createdAt: number;
   lastActivity: number;
@@ -102,11 +102,21 @@ interface Stored {
   handLogFrom?: number;
 }
 
-interface Attachment {
+export interface RoomOptions {
+  /** 테스트용: 딜러 대기 시간을 두지 않아요 */
+  dealLockOff?: boolean;
+}
+
+/** 폰 하나와의 연결. 보내기와 닫기는 상태가 저장된 뒤에 차례대로 나가요. */
+interface Conn {
+  ws: WebSocket;
   connId: string;
   memberId: string | null;
   tokenHash: string | null;
-  openedAt: number;
+  lastSeen: number;
+  /** 서버가 닫기로 한 연결 */
+  closing: boolean;
+  bucket: { tokens: number; at: number; strikes: number };
 }
 
 class Reject extends Error {
@@ -125,223 +135,269 @@ const deny = (code: ErrorCode, message: string): never => {
 export const randomId = (bytes = 8) =>
   [...crypto.getRandomValues(new Uint8Array(bytes))].map((b) => b.toString(16).padStart(2, '0')).join('');
 
-async function sha256(input: string) {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+const sha256 = (input: string) => createHash('sha256').update(input).digest('hex');
+
+/** 새 테이블의 첫 상태 */
+export function newRoom(code: string, cardMode: boolean): RoomData {
+  const now = Date.now();
+  return {
+    room: {
+      code,
+      createdAt: now,
+      lastActivity: now,
+      hostId: null,
+      members: [],
+      game: createGame(DEFAULT_SETTINGS),
+      v: 1,
+      log: [],
+      logSeq: 0,
+      claims: [],
+      turnStartedAt: null,
+      turnId: null,
+      dealUntil: null,
+      dealKey: null,
+      cardMode,
+      deal: null,
+    },
+    undo: [],
+    redo: [],
+  };
+}
+
+export const roomInfo = (s: Stored) => ({
+  code: s.code,
+  phase: s.game.phase,
+  cardMode: !!s.cardMode,
+  players: s.members.map((m) => m.name),
+});
+
+/**
+ * 핸드 기록: 이 테이블에 앉은 사람만 (기기 토큰으로 확인). 공개된 정보만 보내요.
+ * 디버그 코드가 맞으면 모두의 시작 패(holes)까지 보내요. 틀리면 거절.
+ */
+export function roomHistory(s: Stored, token: string, asked: string | null) {
+  if (!/^[a-f0-9]{64}$/.test(token)) return 'forbidden' as const;
+  const hash = sha256(`${s.code}:${token}`);
+  if (!s.members.some((m) => m.tokenHash === hash)) return 'forbidden' as const;
+  if (asked !== null && !isDebugCode(s.code, asked)) return 'bad-code' as const;
+  const debug = asked !== null;
+  const hands = (s.hands ?? []).map((h) => (debug ? h : { ...h, holes: undefined }));
+  return { code: s.code, cardMode: !!s.cardMode, debug, hands };
 }
 
 const fmt = (n: number) => n.toLocaleString('en-US');
 
-export class Room extends DurableObject<Env> {
-  private s: Stored | null = null;
-  private undo: Snapshot[] = [];
+const isOpen = (c: Conn) => !c.closing && c.ws.readyState === WebSocket.OPEN;
+
+export class Room {
+  private s: Stored | null;
+  private undo: Snapshot[];
   /** 되돌린 상태들: 다시 하기(redo)로 앞으로 갈 수 있어요. 새 변경이 생기면 비워요. */
-  private redo: Snapshot[] = [];
-  private alarmAt: number | null = null;
+  private redo: Snapshot[];
+  private conns = new Set<Conn>();
+  /** 한 번에 하나씩 처리해요: 상태 바꾸기 → 저장 → 보내기 */
+  private queue: Promise<void> = Promise.resolve();
+  private outbox: (() => void)[] = [];
+  private dirty = false;
+  private expiry: NodeJS.Timeout | undefined;
   /** Set when the host leaves: the table closes for everyone once the reply is sent. */
   private closeAfterReply = false;
-  private buckets = new Map<string, { tokens: number; at: number; strikes: number }>();
-  private lastMsg = new Map<string, number>();
+  /** 이 서버가 더 이상 맡지 않는 방 */
+  disposed = false;
 
-  constructor(ctx: DurableObjectState, env: Env) {
-    super(ctx, env);
-    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING, PONG));
-    void ctx.blockConcurrencyWhile(async () => {
-      this.s = (await ctx.storage.get<Stored>('room')) ?? null;
-      this.undo = (await ctx.storage.get<Snapshot[]>('undo')) ?? [];
-      this.redo = (await ctx.storage.get<Snapshot[]>('redo')) ?? [];
-      this.alarmAt = await ctx.storage.getAlarm();
-    });
+  constructor(
+    private lease: Lease,
+    private opts: RoomOptions,
+    private onDispose: () => void,
+  ) {
+    this.s = lease.data.room;
+    this.undo = lease.data.undo as Snapshot[];
+    this.redo = lease.data.redo as Snapshot[];
+    this.scheduleExpiry();
   }
 
-  // ---------- HTTP ----------
+  get full() {
+    return this.conns.size >= MAX_SOCKETS;
+  }
 
-  async fetch(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-    const route = url.pathname.split('/').pop();
+  // ---------- 저장과 순서 ----------
 
-    if (route === 'init' && request.method === 'POST') {
-      if (this.s) return new Response('exists', { status: 409 });
-      const { code, cardMode } = (await request.json()) as { code: string; cardMode?: boolean };
-      const now = Date.now();
-      this.s = {
-        code,
-        createdAt: now,
-        lastActivity: now,
-        hostId: null,
-        members: [],
-        game: createGame(DEFAULT_SETTINGS),
-        v: 1,
-        log: [],
-        logSeq: 0,
-        claims: [],
-        turnStartedAt: null,
-        turnId: null,
-        dealUntil: null,
-        dealKey: null,
-        cardMode: cardMode === true,
-        deal: null,
-      };
-      this.undo = [];
-      this.redo = [];
-      this.persist();
-      return Response.json({ code }, { status: 201 });
-    }
-
-    if (!this.s) return new Response('not found', { status: 404 });
-
-    // 핸드 기록: 이 테이블에 앉은 사람만 (기기 토큰으로 확인). 공개된 정보만 보내요.
-    // 디버그 코드(x-debug-code)가 맞으면 모두의 시작 패(holes)까지 보내요. 틀리면 거절.
-    if (route === 'history') {
-      const token = request.headers.get('x-token') ?? '';
-      if (!/^[a-f0-9]{64}$/.test(token)) return new Response('forbidden', { status: 403 });
-      const hash = await sha256(`${this.s.code}:${token}`);
-      if (!this.s.members.some((m) => m.tokenHash === hash)) return new Response('forbidden', { status: 403 });
-      const asked = request.headers.get('x-debug-code');
-      if (asked !== null && !isDebugCode(this.s.code, asked)) return new Response('bad code', { status: 401 });
-      const debug = asked !== null;
-      const hands = (this.s.hands ?? []).map((h) => (debug ? h : { ...h, holes: undefined }));
-      return Response.json(
-        { code: this.s.code, cardMode: !!this.s.cardMode, debug, hands },
-        { headers: { 'cache-control': 'no-store' } },
-      );
-    }
-
-    if (route === 'info') {
-      return Response.json({
-        code: this.s.code,
-        phase: this.s.game.phase,
-        cardMode: !!this.s.cardMode,
-        players: this.s.members.map((m) => m.name),
-      });
-    }
-
-    if (route === 'ws') {
-      if (request.headers.get('Upgrade') !== 'websocket') {
-        return new Response('Expected WebSocket', { status: 426 });
+  /**
+   * 저장이 끝난 뒤에만 답장과 새 상태를 내보내요. 그래서 폰이 본 상태는 서버가 꺼져도 남아 있어요.
+   * 저장하지 못하면 메모리 상태를 버리고 모두 다시 연결하게 해요.
+   */
+  private run(job: () => void | Promise<void>): Promise<void> {
+    this.queue = this.queue.then(async () => {
+      if (this.disposed) return;
+      try {
+        await job();
+        if (this.dirty && this.s) {
+          this.dirty = false;
+          await this.lease.save({ room: this.s, undo: this.undo, redo: this.redo });
+        }
+      } catch (e) {
+        if (!(e instanceof LostRoom)) console.error('room save error', e);
+        this.abandon();
+        return;
       }
-      if (this.ctx.getWebSockets().length >= MAX_SOCKETS) {
-        return new Response('Table is crowded', { status: 503 });
-      }
-      const pair = new WebSocketPair();
-      const [client, server] = Object.values(pair);
-      this.ctx.acceptWebSocket(server);
-      const att: Attachment = { connId: randomId(), memberId: null, tokenHash: null, openedAt: Date.now() };
-      server.serializeAttachment(att);
-      return new Response(null, { status: 101, webSocket: client });
-    }
+      if (this.disposed) return;
+      for (const send of this.outbox.splice(0)) send();
+      if (!this.s || this.conns.size === 0) this.dispose();
+    });
+    return this.queue;
+  }
 
-    return new Response('not found', { status: 404 });
+  private dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    clearTimeout(this.expiry);
+    this.lease.release();
+    this.onDispose();
+  }
+
+  /** 이 서버는 손을 떼요. 폰들은 자동으로 다시 연결해서 저장된 상태를 이어받아요. */
+  abandon() {
+    if (this.disposed) return;
+    this.outbox = [];
+    this.dispose();
+    for (const c of this.conns) c.ws.close(1012, 'Reconnect');
+  }
+
+  /** 연결이 붙기도 전에 끊겼으면 방을 붙잡고 있지 않아요 */
+  releaseIfEmpty() {
+    void this.run(() => undefined);
+  }
+
+  /** 서버가 꺼질 때: 하던 저장을 끝내고 손을 떼요 */
+  async shutdown() {
+    await this.queue;
+    this.abandon();
+  }
+
+  private scheduleExpiry() {
+    clearTimeout(this.expiry);
+    if (!this.s) return;
+    this.expiry = setTimeout(() => void this.run(() => this.expire()), this.s.lastActivity + IDLE_TTL_MS - Date.now());
+    this.expiry.unref();
+  }
+
+  private async expire() {
+    if (!this.s) return;
+    if (Date.now() < this.s.lastActivity + IDLE_TTL_MS) {
+      this.scheduleExpiry();
+      return;
+    }
+    for (const c of this.conns) {
+      this.send(c, { type: 'closed', reason: 'expired' });
+      this.close(c, 4004, 'Room expired');
+    }
+    await this.wipe();
+  }
+
+  private async wipe() {
+    this.s = null;
+    this.undo = [];
+    this.redo = [];
+    this.dirty = false;
+    await this.lease.remove();
   }
 
   // ---------- WebSocket ----------
 
-  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
-    if (typeof message !== 'string' || message.length > MAX_MESSAGE_BYTES) {
-      ws.close(1009, 'Message too large');
-      return;
-    }
-    const att = ws.deserializeAttachment() as Attachment;
-    if (!this.s) {
-      this.send(ws, { type: 'closed', reason: 'expired' });
-      ws.close(4004, 'Room expired');
-      return;
-    }
-    if (!this.takeToken(att.connId)) {
-      const b = this.buckets.get(att.connId);
-      if (b && b.strikes > 20) ws.close(4008, 'Too many messages');
-      else this.send(ws, { type: 'err', code: 'RATE', message: '너무 빨라요. 천천히 눌러 주세요' });
-      return;
-    }
-    this.lastMsg.set(att.connId, Date.now());
+  accept(ws: WebSocket) {
+    const now = Date.now();
+    const c: Conn = {
+      ws,
+      connId: randomId(),
+      memberId: null,
+      tokenHash: null,
+      lastSeen: now,
+      closing: false,
+      bucket: { tokens: RATE_BURST, at: now, strikes: 0 },
+    };
+    this.conns.add(c);
+    ws.on('message', (data, isBinary) => this.onMessage(c, isBinary ? null : data.toString()));
+    ws.on('close', () => {
+      this.conns.delete(c);
+      void this.run(() => this.dropConnection(c));
+    });
+    ws.on('error', () => ws.terminate());
+  }
 
+  private onMessage(c: Conn, message: string | null) {
+    if (this.disposed || c.closing) return;
+    if (message === PING) {
+      c.lastSeen = Date.now();
+      c.ws.send(PONG);
+      return;
+    }
+    if (message === null || message.length > MAX_MESSAGE_BYTES) {
+      c.closing = true;
+      c.ws.close(1009, 'Message too large');
+      return;
+    }
+    if (!this.takeToken(c)) {
+      if (c.bucket.strikes > 20) {
+        c.closing = true;
+        c.ws.close(4008, 'Too many messages');
+      } else {
+        const err: ServerMessage = { type: 'err', code: 'RATE', message: '너무 빨라요. 천천히 눌러 주세요' };
+        c.ws.send(JSON.stringify(err));
+      }
+      return;
+    }
+    c.lastSeen = Date.now();
+    void this.run(() => this.process(c, message));
+  }
+
+  private async process(c: Conn, message: string) {
+    if (!this.s || c.closing) return;
     const msg = parseClientMessage(message);
     if (!msg) {
-      this.send(ws, { type: 'err', code: 'INVALID', message: '잘못된 요청이에요' });
+      this.send(c, { type: 'err', code: 'INVALID', message: '잘못된 요청이에요' });
       return;
     }
     try {
-      await this.handle(ws, att, msg);
-      if (msg.seq !== undefined) this.send(ws, { type: 'ok', seq: msg.seq });
-      if (this.closeAfterReply) {
-        this.closeAfterReply = false;
-        await this.closeTable(ws);
-      }
+      this.handle(c, msg);
+      if (msg.seq !== undefined) this.send(c, { type: 'ok', seq: msg.seq });
     } catch (e) {
       if (e instanceof Reject || e instanceof RuleError) {
         const code = e.code as ErrorCode;
-        this.send(ws, { type: 'err', seq: msg.seq, code, message: e.message });
-        if (code === 'STALE') this.sendState(ws);
+        this.send(c, { type: 'err', seq: msg.seq, code, message: e.message });
+        if (code === 'STALE') this.sendState(c);
       } else {
         console.error('room error', e);
-        this.send(ws, { type: 'err', seq: msg.seq, code: 'INVALID', message: '문제가 생겼어요' });
+        this.send(c, { type: 'err', seq: msg.seq, code: 'INVALID', message: '문제가 생겼어요' });
       }
     }
-  }
-
-  async webSocketClose(ws: WebSocket) {
-    this.dropConnection(ws);
-  }
-
-  async webSocketError(ws: WebSocket) {
-    this.dropConnection(ws);
+    if (this.closeAfterReply) {
+      this.closeAfterReply = false;
+      await this.closeTable(c);
+    }
   }
 
   /** Ends the table: everyone else is told the host closed it, then the room is wiped. */
-  private async closeTable(leaver: WebSocket) {
-    for (const ws of this.ctx.getWebSockets()) {
-      if (ws !== leaver) this.send(ws, { type: 'closed', reason: 'ended' });
-      try {
-        ws.close(4005, 'Table closed by host');
-      } catch {
-        // already closed
-      }
+  private async closeTable(leaver: Conn) {
+    for (const c of this.conns) {
+      if (c !== leaver) this.send(c, { type: 'closed', reason: 'ended' });
+      this.close(c, 4005, 'Table closed by host');
     }
-    this.s = null;
-    this.undo = [];
-    this.redo = [];
-    this.alarmAt = null;
-    await this.ctx.storage.deleteAlarm();
-    await this.ctx.storage.deleteAll();
-  }
-
-  async alarm() {
-    if (!this.s) return;
-    const deadline = this.s.lastActivity + IDLE_TTL_MS;
-    if (Date.now() < deadline) {
-      this.alarmAt = deadline;
-      await this.ctx.storage.setAlarm(deadline);
-      return;
-    }
-    for (const ws of this.ctx.getWebSockets()) {
-      this.send(ws, { type: 'closed', reason: 'expired' });
-      try {
-        ws.close(4004, 'Room expired');
-      } catch {
-        // already closed
-      }
-    }
-    this.s = null;
-    this.undo = [];
-    this.redo = [];
-    this.alarmAt = null;
-    await this.ctx.storage.deleteAll();
+    await this.wipe();
   }
 
   // ---------- dispatch ----------
 
-  private async handle(ws: WebSocket, att: Attachment, msg: Envelope) {
+  private handle(c: Conn, msg: Envelope) {
     const s = this.s as Stored;
     if (msg.type === 'hello') {
-      att.tokenHash = await sha256(`${s.code}:${msg.token}`);
-      att.memberId = s.members.find((m) => m.tokenHash === att.tokenHash)?.id ?? null;
-      ws.serializeAttachment(att);
+      c.tokenHash = sha256(`${s.code}:${msg.token}`);
+      c.memberId = s.members.find((m) => m.tokenHash === c.tokenHash)?.id ?? null;
       this.broadcast();
       return;
     }
-    if (!att.tokenHash) deny('FORBIDDEN', '먼저 연결해 주세요');
+    if (!c.tokenHash) deny('FORBIDDEN', '먼저 연결해 주세요');
 
-    const me = att.memberId ? s.members.find((m) => m.id === att.memberId) : undefined;
+    const me = c.memberId ? s.members.find((m) => m.id === c.memberId) : undefined;
     const requireMember = () => me ?? deny('FORBIDDEN', '먼저 테이블에 참가해 주세요');
     const requireHost = () => {
       const m = requireMember();
@@ -367,16 +423,14 @@ export class Room extends DurableObject<Env> {
         if (me) deny('INVALID', '이미 앉아 있어요');
         const name = this.uniqueName(msg.name);
         if (s.members.length >= MAX_MEMBERS) deny('INVALID', '좌석이 꽉 찼어요');
-        const member: Member = { id: randomId(), name, tokenHash: att.tokenHash, manual: false, joinedAt: Date.now() };
+        const member: Member = { id: randomId(), name, tokenHash: c.tokenHash, manual: false, joinedAt: Date.now() };
         s.game = addPlayer(s.game, member.id, name);
         s.members.push(member);
         s.hostId ??= member.id;
-        s.claims = s.claims.filter((c) => c.connId !== att.connId);
-        for (const other of this.ctx.getWebSockets()) {
-          const oa = other.deserializeAttachment() as Attachment;
-          if (oa.tokenHash === att.tokenHash) {
-            oa.memberId = member.id;
-            other.serializeAttachment(oa);
+        s.claims = s.claims.filter((k) => k.connId !== c.connId);
+        for (const other of this.conns) {
+          if (other.tokenHash === c.tokenHash) {
+            other.memberId = member.id;
           }
         }
         this.log('table', `${name} 입장`);
@@ -400,24 +454,24 @@ export class Room extends DurableObject<Env> {
         const othersHere = s.members.some((m) => m.id !== target.id && !this.isAway(m));
         const targetHere = !target.manual && !this.isAway(target);
         if (!othersHere && !targetHere) {
-          this.applyClaim(target, att.tokenHash as string);
+          this.applyClaim(target, c.tokenHash as string);
           this.log('table', `${target.name} 새 기기로 복귀`);
           this.commit();
           return;
         }
-        s.claims = s.claims.filter((c) => c.connId !== att.connId);
+        s.claims = s.claims.filter((k) => k.connId !== c.connId);
         s.claims.push({
           id: randomId(),
           playerId: target.id,
           at: Date.now(),
-          tokenHash: att.tokenHash as string,
-          connId: att.connId,
+          tokenHash: c.tokenHash as string,
+          connId: c.connId,
         });
         this.commit();
         return;
       }
       case 'cancelClaim': {
-        s.claims = s.claims.filter((c) => c.connId !== att.connId);
+        s.claims = s.claims.filter((k) => k.connId !== c.connId);
         this.commit();
         return;
       }
@@ -430,9 +484,8 @@ export class Room extends DurableObject<Env> {
           this.applyClaim(target, claim.tokenHash);
           this.log('table', `${m.name}님이 ${target.name}의 자리를 새 기기로 옮김`);
         } else {
-          for (const other of this.ctx.getWebSockets()) {
-            const oa = other.deserializeAttachment() as Attachment;
-            if (oa.connId === claim.connId) {
+          for (const other of this.conns) {
+            if (other.connId === claim.connId) {
               this.send(other, { type: 'err', code: 'FORBIDDEN', message: '테이블에서 요청을 거절했어요' });
             }
           }
@@ -770,14 +823,12 @@ export class Room extends DurableObject<Env> {
     if (s.hostId === target.id) {
       s.hostId = (s.members.find((m) => !m.manual && !this.isAway(m)) ?? s.members.find((m) => !m.manual))?.id ?? null;
     }
-    for (const ws of this.ctx.getWebSockets()) {
-      const oa = ws.deserializeAttachment() as Attachment;
-      if (oa.memberId !== target.id) continue;
-      oa.memberId = null;
-      ws.serializeAttachment(oa);
+    for (const c of this.conns) {
+      if (c.memberId !== target.id) continue;
+      c.memberId = null;
       if (how === 'kicked') {
-        this.send(ws, { type: 'closed', reason: 'kicked' });
-        ws.close(4002, 'Removed by host');
+        this.send(c, { type: 'closed', reason: 'kicked' });
+        this.close(c, 4002, 'Removed by host');
       }
     }
     this.undo.push({ label: `${target.name} ${how === 'left' ? '나감' : '내보내짐'}`, game: before });
@@ -795,16 +846,13 @@ export class Room extends DurableObject<Env> {
     target.tokenHash = tokenHash;
     target.manual = false;
     s.claims = s.claims.filter((c) => c.playerId !== target.id);
-    for (const ws of this.ctx.getWebSockets()) {
-      const oa = ws.deserializeAttachment() as Attachment;
-      if (oa.tokenHash === tokenHash) {
-        oa.memberId = target.id;
-        ws.serializeAttachment(oa);
-      } else if (oa.memberId === target.id) {
-        oa.memberId = null;
-        ws.serializeAttachment(oa);
-        this.send(ws, { type: 'closed', reason: 'replaced' });
-        ws.close(4001, 'Seat moved to another device');
+    for (const c of this.conns) {
+      if (c.tokenHash === tokenHash) {
+        c.memberId = target.id;
+      } else if (c.memberId === target.id) {
+        c.memberId = null;
+        this.send(c, { type: 'closed', reason: 'replaced' });
+        this.close(c, 4001, 'Seat moved to another device');
       }
     }
   }
@@ -838,7 +886,7 @@ export class Room extends DurableObject<Env> {
     const key = g.phase === 'betting' ? `${g.handNo}:${g.street}` : null;
     if (key !== (s.dealKey ?? null)) {
       // 카드 모드에서는 앱이 바로 카드를 깔아서 기다릴 필요가 없어요
-      const ms = this.env.DEAL_LOCK_OFF === '1' || s.cardMode ? 0 : dealLockMs(g);
+      const ms = this.opts.dealLockOff || s.cardMode ? 0 : dealLockMs(g);
       s.dealUntil = ms > 0 ? Date.now() + ms : null;
       s.dealKey = key;
     }
@@ -848,33 +896,21 @@ export class Room extends DurableObject<Env> {
   }
 
   private persist() {
-    const s = this.s as Stored;
-    void this.ctx.storage.put({ room: s, undo: this.undo, redo: this.redo });
-    const deadline = s.lastActivity + IDLE_TTL_MS;
-    if (this.alarmAt === null || Math.abs(deadline - this.alarmAt) > 30 * 60 * 1000) {
-      this.alarmAt = deadline;
-      void this.ctx.storage.setAlarm(deadline);
-    }
+    this.dirty = true;
+    this.scheduleExpiry();
   }
 
   // ---------- presence ----------
-
-  private socketLastSeen(ws: WebSocket, att: Attachment) {
-    const auto = this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? 0;
-    return Math.max(att.openedAt, auto, this.lastMsg.get(att.connId) ?? 0);
-  }
 
   private presence(memberId: string) {
     const now = Date.now();
     let connections = 0;
     let lastSeen = 0;
-    for (const ws of this.ctx.getWebSockets()) {
-      if (ws.readyState !== WebSocket.OPEN) continue;
-      const att = ws.deserializeAttachment() as Attachment;
-      if (att.memberId !== memberId) continue;
-      const seen = this.socketLastSeen(ws, att);
-      lastSeen = Math.max(lastSeen, seen);
-      if (now - seen < AWAY_AFTER_MS) connections += 1;
+    for (const c of this.conns) {
+      if (!isOpen(c)) continue;
+      if (c.memberId !== memberId) continue;
+      lastSeen = Math.max(lastSeen, c.lastSeen);
+      if (now - c.lastSeen < AWAY_AFTER_MS) connections += 1;
     }
     return { connections, lastSeen };
   }
@@ -883,26 +919,21 @@ export class Room extends DurableObject<Env> {
     return m.manual || this.presence(m.id).connections === 0;
   }
 
-  private dropConnection(ws: WebSocket) {
-    const att = ws.deserializeAttachment() as Attachment | null;
-    if (!att || !this.s) return;
-    this.buckets.delete(att.connId);
-    this.lastMsg.delete(att.connId);
+  private dropConnection(c: Conn) {
+    if (!this.s) return;
     const before = this.s.claims.length;
-    this.s.claims = this.s.claims.filter((c) => c.connId !== att.connId);
+    this.s.claims = this.s.claims.filter((k) => k.connId !== c.connId);
     if (before !== this.s.claims.length) this.persist();
-    this.broadcast(ws);
+    this.broadcast();
   }
 
-  private takeToken(connId: string) {
+  private takeToken({ bucket: b }: Conn) {
     const now = Date.now();
-    const b = this.buckets.get(connId) ?? { tokens: RATE_BURST, at: now, strikes: 0 };
     b.tokens = Math.min(RATE_BURST, b.tokens + ((now - b.at) / 1000) * RATE_PER_SEC);
     b.at = now;
     const ok = b.tokens >= 1;
     if (ok) b.tokens -= 1;
     else b.strikes += 1;
-    this.buckets.set(connId, b);
     return ok;
   }
 
@@ -934,10 +965,9 @@ export class Room extends DurableObject<Env> {
     };
   }
 
-  private stateFor(ws: WebSocket, room: RoomView): ServerMessage {
+  private stateFor(c: Conn, room: RoomView): ServerMessage {
     const s = this.s as Stored;
-    const att = ws.deserializeAttachment() as Attachment;
-    const id = att.memberId;
+    const id = c.memberId;
     return {
       type: 'state',
       v: s.v,
@@ -946,7 +976,7 @@ export class Room extends DurableObject<Env> {
       you: {
         id,
         isHost: !!id && s.hostId === id,
-        claimId: s.claims.find((c) => c.connId === att.connId)?.id ?? null,
+        claimId: s.claims.find((k) => k.connId === c.connId)?.id ?? null,
         legal: id ? legalActions(s.game, id) : null,
         hole: this.holeFor(id),
       },
@@ -961,27 +991,30 @@ export class Room extends DurableObject<Env> {
     return deal.hole[id] ?? null;
   }
 
-  private sendState(ws: WebSocket) {
+  private sendState(c: Conn) {
     if (!this.s) return;
-    this.send(ws, this.stateFor(ws, this.view()));
+    this.send(c, this.stateFor(c, this.view()));
   }
 
-  private broadcast(except?: WebSocket) {
+  private broadcast() {
     if (!this.s) return;
     const room = this.view();
-    for (const ws of this.ctx.getWebSockets()) {
-      if (ws === except || ws.readyState !== WebSocket.OPEN) continue;
-      const att = ws.deserializeAttachment() as Attachment;
-      if (!att.tokenHash) continue;
-      this.send(ws, this.stateFor(ws, room));
+    for (const c of this.conns) {
+      if (!isOpen(c) || !c.tokenHash) continue;
+      this.send(c, this.stateFor(c, room));
     }
   }
 
-  private send(ws: WebSocket, msg: ServerMessage) {
-    try {
-      ws.send(JSON.stringify(msg));
-    } catch {
-      // socket went away mid-send
-    }
+  private send(c: Conn, msg: ServerMessage) {
+    this.outbox.push(() => {
+      if (c.ws.readyState !== WebSocket.OPEN) return;
+      // 저장하는 동안 흐른 시간만큼 폰의 시계 보정이 틀어지지 않게, 보내는 순간의 시각을 넣어요
+      c.ws.send(JSON.stringify(msg.type === 'state' ? { ...msg, serverNow: Date.now() } : msg));
+    });
+  }
+
+  private close(c: Conn, code: number, reason: string) {
+    c.closing = true;
+    this.outbox.push(() => c.ws.close(code, reason));
   }
 }

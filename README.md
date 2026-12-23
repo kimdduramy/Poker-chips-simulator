@@ -2,7 +2,7 @@
 
 **칩은 폰으로, 카드는 테이블에서.** 친구들이랑 실제 카드로 홀덤을 칠 때, 칩 대신 각자 폰으로 베팅·콜·레이즈하고 팟을 나눠 갖는 실시간 칩 관리 앱이에요.
 
-**바로 쓰기:** [chip-poker.pages.dev](https://chip-poker.pages.dev)
+**바로 쓰기:** `https://<Firebase 프로젝트 ID>.web.app`
 
 <p>
   <img src="docs/ko-your-turn.png" width="200" alt="내 차례: 아래쪽이 노랗게 바뀌고 폴드, 콜, 레이즈 버튼이 나온 화면" />
@@ -27,7 +27,7 @@
 - **폰 없는 사람 자리**: 메뉴에서 자리를 추가하고 다른 사람이 대신 눌러줄 수 있어요.
 - **기록**: 메뉴 → 기록에서 핸드별로 누가 언제 무엇을 했는지 최근 100개까지 볼 수 있어요.
 - **카드 모드 (실험)**: 테이블을 만들 때 **앱 카드**를 고르면 앱이 카드를 섞어 각자 폰에 2장씩 나눠주고, 보드를 스트리트마다 펼치고, 쇼다운에서 족보로 승자를 정해 팟을 자동으로 지급해요. 내 카드는 서버가 나한테만 보내요. 카드 모드에서는 이전 핸드로 되돌릴 수 없어요.
-- **테스트 판**: [`/test`](https://chip-poker.pages.dev/test)로 들어가면 봇 1~7명이 앉은 판이 바로 차려져요. 봇 차례에는 봇의 버튼이 바로 떠서 혼자서도 끝까지 돌려볼 수 있어요.
+- **테스트 판**: `/test`로 들어가면 봇 1~7명이 앉은 판이 바로 차려져요. 봇 차례에는 봇의 버튼이 바로 떠서 혼자서도 끝까지 돌려볼 수 있어요.
 - **정산**: 바이인·리바이·최종 손익과 최소 송금 횟수를 계산해요.
 - **큰 화면 모드**: 아이패드나 노트북을 테이블 가운데 두고 팟, 차례, 스택을 크게 보여줘요.
 
@@ -45,30 +45,46 @@
 
 ```bash
 npm install
-npm run dev          # 워커(:8787) + Vite(:5173), /api는 프록시
+npm run dev          # 서버(:8787, 메모리 저장) + Vite(:5173), /api는 프록시
 ```
 
 `http://localhost:5173`을 창 두 개(일반 + 시크릿)로 열면 혼자서 두 명으로 칠 수 있어요. 혼자 여러 명을 테스트하려면 `http://localhost:5173/test`를 쓰면 돼요.
 
 ```bash
 npm run typecheck    # 타입 검사
-npm run test         # 단위 테스트 + 워커 테스트
+npm run test         # 단위 테스트 + 서버 테스트
+npm run test:firestore # 서버 테스트를 Firestore 에뮬레이터로 (firebase-tools, Java 25 필요)
 npx playwright test  # 폰 여러 대를 흉내 낸 e2e 테스트
 npm run shots        # 모든 화면 스크린샷 (/tmp/pp-shots)
 ```
 
 ## 배포
 
-Cloudflare에 GitHub를 연결해 두어서, **`main`에 머지하면 자동으로 배포돼요.**
+**`main`에 머지하면 GitHub Actions가 테스트한 뒤 Firebase로 자동 배포해요.** (`.github/workflows/ci.yml`)
 
-- **서버 (Worker `chip-poker-api`)**: Workers Builds, 루트 폴더 `worker`
-- **사이트 (Pages `chip-poker`)**: 빌드 `npm run build`, 출력 `dist`, `NODE_VERSION=22`
+- **사이트**: Firebase Hosting. `/api` 요청은 서버로 넘겨줘요.
+- **서버 `chip-poker-api`**: 같은 프로젝트의 Cloud Run (도쿄). Hosting은 WebSocket을 넘겨주지 못해서 게임 화면은 서버에 바로 연결해요.
+- **방 상태**: Firestore의 `rooms`. 12시간 동안 안 쓰면 지워져요. 서버만 읽고 쓸 수 있어요.
 
 변경은 브랜치에서 작업하고 PR로 올린 뒤 Merge해요.
 
+### 처음 한 번만 하는 설정
+
+1. [Firebase 콘솔](https://console.firebase.google.com)에서 프로젝트를 만들고, **Blaze 요금제**로 바꾸고, **Hosting → 시작하기**를 눌러요.
+   Blaze는 카드 등록이 필요해요. 무료 사용량이 있지만, 넘으면 요금이 나와요. **예산 알림**도 같이 걸어 두세요.
+2. [Google Cloud Shell](https://shell.cloud.google.com)에서 실행해요.
+   ```bash
+   git clone https://github.com/kimdduramy/Poker-chips-simulator && cd Poker-chips-simulator
+   bash scripts/setup-firebase.sh <프로젝트 ID>
+   ```
+3. 마지막에 나오는 두 값을 GitHub **Settings → Secrets and variables → Actions → Variables**에 넣어요.
+4. GitHub **Actions → CI → Run workflow**를 눌러 첫 배포를 해요. 다음부터는 머지할 때마다 자동이에요.
+
+내 도메인을 쓰면 Variables에 `SITE_ORIGIN`(예: `https://poker.example.com`)도 넣어요. 안 넣으면 서버가 그 주소의 연결을 거절해요.
+
 ## 기술 스택
 
-React 19, Vite, TypeScript, Cloudflare Pages · Workers · Durable Objects (SQLite, WebSocket), Vitest, Playwright.
+React 19, Vite, TypeScript, Firebase Hosting, Cloud Run (Node.js, WebSocket), Firestore, Vitest, Playwright.
 
 ## 효과음
 

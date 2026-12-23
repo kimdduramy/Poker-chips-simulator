@@ -8,6 +8,9 @@ export type Status = 'connecting' | 'open' | 'reconnecting' | 'missing' | 'close
 export type ClosedReason = 'expired' | 'kicked' | 'replaced' | 'ended';
 export type Reply = { ok: true } | { ok: false; code: string; message: string };
 
+/** Firebase Hosting은 WebSocket을 넘겨주지 못해서, 배포판은 Cloud Run 주소로 바로 연결해요. 비어 있으면 같은 주소. */
+const WS_ORIGIN = (import.meta.env.VITE_API_ORIGIN || location.origin).replace(/^http/, 'ws');
+
 const PING_EVERY = 10_000;
 const SILENCE_LIMIT = 25_000;
 const REQUEST_TIMEOUT = 8_000;
@@ -52,8 +55,7 @@ export function useRoom(code: string): RoomConnection {
       old.onmessage = null;
       old.close();
     }
-    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const ws = new WebSocket(`${proto}://${location.host}/api/rooms/${code}/ws`);
+    const ws = new WebSocket(`${WS_ORIGIN}/api/rooms/${code}/ws`);
     wsRef.current = ws;
     lastRx.current = Date.now();
 

@@ -1,12 +1,42 @@
-import { exports } from 'cloudflare:workers';
+import type { AddressInfo } from 'node:net';
+import { afterAll } from 'vitest';
+import { WebSocket } from 'ws';
 import type { ClientMessage, ServerMessage } from '../../shared/protocol';
+import { FirestoreStore } from '../src/firestoreStore';
+import { createServer } from '../src/http';
+import { MemoryStore, type RoomStore } from '../src/store';
 
 type StateMsg = Extract<ServerMessage, { type: 'state' }>;
 
-export const BASE = 'https://chip-poker.pages.dev';
+export const SITE = 'https://my-poker.web.app';
 
-export async function api(path: string, init?: RequestInit) {
-  return exports.default.fetch(`${BASE}${path}`, init);
+/** 보통은 메모리 저장소로, `npm run test:firestore`에서는 Firestore 에뮬레이터로 같은 테스트를 돌려요 */
+export const store: RoomStore = process.env.FIRESTORE_EMULATOR_HOST ? new FirestoreStore() : new MemoryStore();
+
+/** 진짜 서버를 빈 포트에 띄워요. 테스트는 바로바로 행동해야 해서 딜러 대기 시간은 꺼요 (잠금 자체는 따로 테스트). */
+export async function startServer() {
+  const app = createServer({ store, allowedOrigins: [SITE], dealLockOff: true });
+  await new Promise<void>((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
+  afterAll(() => app.shutdown());
+  return { ...app, base };
+}
+
+export const main = await startServer();
+
+export const api = (path: string, init?: RequestInit) => fetch(`${main.base}${path}`, init);
+
+/** WebSocket 연결. 서버가 거절하면 HTTP 상태 코드를 돌려줘요. */
+export function open(path: string, headers: Record<string, string> = {}, base = main.base) {
+  return new Promise<WebSocket | number>((resolve, reject) => {
+    const ws = new WebSocket(`${base.replace('http', 'ws')}${path}`, { headers });
+    ws.on('open', () => resolve(ws));
+    ws.on('unexpected-response', (req, res) => {
+      resolve(res.statusCode ?? 0);
+      req.destroy();
+    });
+    ws.on('error', reject);
+  });
 }
 
 let ipCounter = 0;
@@ -14,7 +44,7 @@ let ipCounter = 0;
 export async function createRoom(ip = `10.0.0.${++ipCounter}`, opts: { cardMode?: boolean } = {}): Promise<string> {
   const res = await api('/api/rooms', {
     method: 'POST',
-    headers: { 'cf-connecting-ip': ip },
+    headers: { 'fastly-client-ip': ip },
     body: opts.cardMode ? JSON.stringify({ cardMode: true }) : undefined,
   });
   if (res.status !== 201) throw new Error(`create failed ${res.status}`);
@@ -23,28 +53,39 @@ export async function createRoom(ip = `10.0.0.${++ipCounter}`, opts: { cardMode?
 
 export const tokenFor = (n: number) => n.toString(16).padStart(64, '0');
 
+/** 같은 서버, 같은 테이블에 연결된 클라이언트들 */
+const tables = new Map<string, Set<Client>>();
+const peersOf = (key: string) => {
+  if (!tables.has(key)) tables.set(key, new Set());
+  return tables.get(key)!;
+};
+
 export class Client {
   messages: ServerMessage[] = [];
   closed: { code: number; reason: string } | null = null;
   private waiters: (() => void)[] = [];
   private seq = 0;
 
-  private constructor(public ws: WebSocket) {
+  private constructor(
+    public ws: WebSocket,
+    private peers: Set<Client>,
+  ) {
+    peers.add(this);
     ws.addEventListener('message', (e) => {
-      this.messages.push(JSON.parse(e.data as string));
+      if (e.data !== 'pong') this.messages.push(JSON.parse(e.data as string));
       this.flush();
     });
     ws.addEventListener('close', (e) => {
       this.closed = { code: e.code, reason: e.reason };
+      this.peers.delete(this);
       this.flush();
     });
   }
 
-  static async connect(code: string, token?: string) {
-    const res = await api(`/api/rooms/${code}/ws`, { headers: { Upgrade: 'websocket' } });
-    if (!res.webSocket) throw new Error(`upgrade failed ${res.status}`);
-    res.webSocket.accept();
-    const client = new Client(res.webSocket);
+  static async connect(code: string, token?: string, base?: string) {
+    const ws = await open(`/api/rooms/${code}/ws`, {}, base);
+    if (typeof ws === 'number') throw new Error(`upgrade failed ${ws}`);
+    const client = new Client(ws, peersOf(`${base} ${code}`));
     if (token) {
       client.send({ type: 'hello', token });
       await client.waitFor((m) => m.type === 'state');
@@ -95,6 +136,13 @@ export class Client {
   async ok(msg: ClientMessage | Record<string, unknown>) {
     const reply = await this.request(msg);
     if (reply.type !== 'ok') throw new Error(`expected ok for ${JSON.stringify(msg)}, got ${JSON.stringify(reply)}`);
+    // 진짜 네트워크라 다른 폰에는 조금 늦게 도착해요. 모두 같은 상태를 볼 때까지 기다려요.
+    const { v } = this.state;
+    await Promise.all(
+      [...this.peers]
+        .filter((c) => c.messages.some((m) => m.type === 'state'))
+        .map((c) => c.waitFor(() => c.closed !== null || c.messages.some((m) => m.type === 'state' && m.v >= v))),
+    );
     return this.state;
   }
 

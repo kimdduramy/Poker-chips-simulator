@@ -68,12 +68,11 @@
 
 ## 5. 브랜치용 테스트 서버
 
-브랜치 미리보기 화면도 지금은 실제 서버에 붙어요. Durable Object를 쓰는 워커는
-Cloudflare가 브랜치별 미리보기를 만들어 주지 않아서예요.
+지금은 `main`만 배포돼요. 머지 전에 폰으로 직접 써 보려면 테스트용 서버가 따로 있어야 해요.
 
-- `worker/wrangler.jsonc`에 `staging` 환경(`chip-poker-api-staging`)을 추가해요.
-- `wrangler.toml`의 Pages 미리보기 환경이 테스트 서버로 연결되게 해요.
-- Cloudflare 대시보드에서 직접 해야 할 것: Workers Builds에서 main이 아닌 브랜치를 `wrangler deploy --env staging`으로 배포하게 설정해요.
+- 테스트용 Firebase 프로젝트를 하나 더 만들고 `scripts/setup-firebase.sh`를 실행해요.
+- 스크립트의 GitHub 연결 조건이 `main`만 허용하니, 테스트 프로젝트에서는 브랜치도 허용하게 바꿔요.
+- `ci.yml`의 `deploy`를 PR에서 테스트 프로젝트로도 돌게 해요.
 
 ## 6. 작은 화면
 
